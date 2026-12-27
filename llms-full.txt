@@ -348,7 +348,7 @@ One page on how Reqsign is put together. Everything you compose is one of five p
 
 Signer
 
-├── Context            where I/O comes from (files, HTTP, env, commands)
+├── Context            where I/O comes from (files, HTTP, env, commands, timers)
 
 ├── ProvideCredential  where credentials come from
 
@@ -407,20 +407,21 @@ let signer = signer
 
 `Context` answers "where does I/O come from?" Credential providers need to read files, call metadata endpoints, inspect environment variables, and sometimes run CLIs — but Reqsign never hard-codes how. Every capability is a trait slot:
 
-| Capability         | Trait          | Default (default-context) |
-| ------------------ | -------------- | ------------------------- |
-| Read files         | FileRead       | TokioFileRead             |
-| Send HTTP requests | HttpSend       | ReqwestHttpSend           |
-| Read environment   | Env            | OsEnv                     |
-| Execute commands   | CommandExecute | TokioCommandExecute       |
+| Capability          | Trait          | Default (default-context) |
+| ------------------- | -------------- | ------------------------- |
+| Read files          | FileRead       | TokioFileRead             |
+| Send HTTP requests  | HttpSend       | ReqwestHttpSend           |
+| Read environment    | Env            | OsEnv                     |
+| Execute commands    | CommandExecute | TokioCommandExecute       |
+| Wait for a deadline | Sleep          | TokioSleep                |
 
-`Context::new()` wires **no-op stubs**, not silent fallbacks: a credential source that needs HTTP against a stub context returns an error instead of quietly doing nothing, so you always know which capabilities you granted. The facade's `default_context()` returns the full assembly in the table.
+`Context::new()` wires **no-op stubs**, not silent fallbacks: a credential source that needs HTTP against a stub context returns an error instead of quietly doing nothing, so you always know which capabilities you granted. On native targets, `default_context()` supplies all five components. On WASM it supplies HTTP and environment access.
 
 ```
 
 use reqsign::aws::{DefaultCredentialProvider, RequestSigner};
 
-use reqsign::{Context, OsEnv, Signer};
+use reqsign::{Context, OsEnv, Signer, TokioSleep};
 
 use reqsign_command_execute_tokio::TokioCommandExecute;
 
@@ -441,7 +442,9 @@ fn main() {
 
         .with_env(OsEnv)
 
-        .with_command_execute(TokioCommandExecute);
+        .with_command_execute(TokioCommandExecute)
+
+        .with_sleep(TokioSleep);
 
     let _signer = Signer::new(
 
@@ -458,7 +461,7 @@ fn main() {
 
 ```
 
-This explicit assembly also needs `reqsign-file-read-tokio`,`reqsign-command-execute-tokio`, and `reqsign-http-send-reqwest` as direct dependencies; `default_context()` supplies the same components through the facade.
+This explicit assembly also needs `reqsign-file-read-tokio`,`reqsign-command-execute-tokio`, and `reqsign-http-send-reqwest` as direct dependencies. The facade re-exports `TokioSleep` with `default-context`.
 
 Why traits instead of feature flags: tests inject static env maps and canned HTTP responses without process-global mutation; sandboxes withhold capabilities by simply not providing them; and WASM targets provide browser-backed implementations. See[Custom runtimes & WASM](/docs/guides/custom-runtimes/).
 
@@ -670,7 +673,7 @@ The same components are reachable at three levels — pick by how much you want 
 
 use reqsign::aws::{DefaultCredentialProvider, RequestSigner};
 
-use reqsign::{Context, OsEnv, Signer};
+use reqsign::{Context, OsEnv, Signer, TokioSleep};
 
 use reqsign_command_execute_tokio::TokioCommandExecute;
 
@@ -691,7 +694,9 @@ fn main() {
 
         .with_env(OsEnv)
 
-        .with_command_execute(TokioCommandExecute);
+        .with_command_execute(TokioCommandExecute)
+
+        .with_sleep(TokioSleep);
 
     let _signer = Signer::new(
 
@@ -1349,7 +1354,7 @@ url: https://reqsign.apache.org/docs/guides/custom-runtimes/
 
 Everything I/O-shaped in Reqsign flows through[Context](/docs/architecture/#context). Replace any slot to run on your own runtime, add instrumentation, sandbox capabilities — or compile to WebAssembly, which is just the strictest custom runtime of all.
 
-## The four traits[​](#the-four-traits "Direct link to The four traits")
+## Runtime traits[​](#runtime-traits "Direct link to Runtime traits")
 
 | Trait          | Method                                                | Used for                                  |
 | -------------- | ----------------------------------------------------- | ----------------------------------------- |
@@ -1357,10 +1362,19 @@ Everything I/O-shaped in Reqsign flows through[Context](/docs/architecture/#cont
 | HttpSend       | http\_send(Request<Bytes>) -> Result<Response<Bytes>> | Metadata endpoints, STS/OIDC exchanges    |
 | Env            | var(key), vars(), home\_dir()                         | Environment-based sources, path expansion |
 | CommandExecute | command\_execute(cmd, args) -> Result<Output>         | CLI-backed sources (e.g. Azure CLI)       |
+| Sleep          | sleep(duration) -> Result<()>                         | IMDSv2 region discovery deadline          |
 
 (Signatures abbreviated — see[docs.rs/reqsign-core](https://docs.rs/reqsign-core) for the precise forms; all futures are `MaybeSend`.)
 
-The ready-made components the facade uses are ordinary implementations of these traits: `TokioFileRead`, `ReqwestHttpSend`, `TokioCommandExecute`, plus `OsEnv` from `reqsign-core`. Mix them freely with your own.
+The ready-made components the facade uses are ordinary implementations of these traits: `TokioFileRead`, `ReqwestHttpSend`, `TokioCommandExecute`,`TokioSleep`, and `OsEnv` from `reqsign-core`. Mix them freely with your own.
+
+### Migrating IMDSv2 region discovery[​](#migrating-imdsv2-region-discovery "Direct link to Migrating IMDSv2 region discovery")
+
+`IMDSv2RegionProvider` now uses the context timer for its deadline. If you build a context with `Context::new()` or `Context::default()`, add`.with_sleep(timer)` alongside `.with_http_send(http)`. On WASM, supply a host timer even when starting from `reqsign::default_context()`. Without a timer, a pending metadata request fails as soon as the wait is polled.
+
+On native targets, `reqsign::default_context()` installs `TokioSleep`. Polling it panics unless the Tokio runtime has time enabled. If you build the runtime manually, call `Builder::enable_time()` or `Builder::enable_all()`.
+
+A custom timer should return `Ok(())` when the duration elapses and`Err` if it cannot wait. Dropping the future cancels the wait.
 
 ## Example: an instrumented HTTP sender[​](#example-an-instrumented-http-sender "Direct link to Example: an instrumented HTTP sender")
 
@@ -1749,7 +1763,7 @@ Passing `Some(duration)` does **not** universally mean "presign" — the configu
 * Cloudflare has no query authentication at all, so it rejects `expires_in`instead of ignoring it.
 * Vercel Blob and Vercel Artifacts reject `expires_in`; header signing is their only mode.
 * Yandex Disk rejects `expires_in`; header signing is its only mode.
-* Baidu Netdisk rejects `expires_in`; its signer adds a static `access_token`query parameter and has no separate presign lifetime.
+* Baidu Netdisk rejects `expires_in`; its signer adds an `access_token`query parameter and has no separate presign lifetime.
 
 The [provider matrix](/docs/providers/) carries the authoritative header/query flags, and the[expiration contract](/docs/reference/signing-contracts/#expiration-semantics)states the exact semantics.
 
@@ -1941,14 +1955,14 @@ Everything else on this page is the detail behind those steps.
 
 ## Dependency versions[​](#dependency-versions "Direct link to Dependency versions")
 
-| Crate                                                                                                                                                                                                                                               | 0.20 line | 0.21 line |
-| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- | --------- |
-| reqsign                                                                                                                                                                                                                                             | 0.20.x    | 0.21.x    |
-| reqsign-core, reqsign-aws-core, every established service crate, reqsign-file-read-tokio, reqsign-command-execute-tokio                                                                                                                             | 3.x       | 4.0.0     |
-| reqsign-http-send-reqwest                                                                                                                                                                                                                           | 4.0.x     | 5.0.0     |
-| reqsign-crypto-rustcrypto                                                                                                                                                                                                                           | —         | 1.0.0     |
-| reqsign-crypto-boring                                                                                                                                                                                                                               | —         | 1.0.0     |
-| reqsign-aliyun-drive, reqsign-baidu-netdisk, reqsign-cloudflare, reqsign-dropbox, reqsign-github, reqsign-koofr, reqsign-oauth2, reqsign-onedrive, reqsign-seafile, reqsign-upyun, reqsign-vercel, reqsign-yandex-disk, and the B2 crate reqsign-b2 | —         | 1.0.0     |
+| Crate                                                                                                                                                                                                                                               | 0.20 line | 0.21 line                                               |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- | ------------------------------------------------------- |
+| reqsign                                                                                                                                                                                                                                             | 0.20.x    | 0.21.x                                                  |
+| reqsign-core, reqsign-aws-core, every established service crate, reqsign-file-read-tokio, reqsign-command-execute-tokio                                                                                                                             | 3.x       | 4.0.0                                                   |
+| reqsign-http-send-reqwest                                                                                                                                                                                                                           | 4.0.x     | 5.0.0                                                   |
+| reqsign-crypto-rustcrypto                                                                                                                                                                                                                           | —         | 1.0.0 at the 0.21.0 release, 2.x also supports core 4.x |
+| reqsign-crypto-boring                                                                                                                                                                                                                               | —         | 1.0.0                                                   |
+| reqsign-aliyun-drive, reqsign-baidu-netdisk, reqsign-cloudflare, reqsign-dropbox, reqsign-github, reqsign-koofr, reqsign-oauth2, reqsign-onedrive, reqsign-seafile, reqsign-upyun, reqsign-vercel, reqsign-yandex-disk, and the B2 crate reqsign-b2 | —         | 1.0.0                                                   |
 
 Mixing core majors does not compile, because the traits are the compatibility boundary. Upgrade the facade and every directly used `reqsign-*` crate in the same change:
 
@@ -2055,22 +2069,29 @@ let digest = reqsign_core::hash::hex_sha256(ctx.crypto_provider()?, body)?;
 
 ### Backend crates and features[​](#backend-crates-and-features "Direct link to Backend crates and features")
 
-* `reqsign-crypto-rustcrypto` keeps MD5, SHA-1, SHA-256, and HMAC-SHA-1/256/512 unconditional. `rsa`, `p256`, and `aes-gcm` are additive features, all enabled by default. `aes-gcm` also enables `getrandom` for secure random generation. A hash/HMAC-only build uses `default-features = false`.
+The original 0.21.0 release used `reqsign-crypto-rustcrypto` 1.x. Version 2 keeps the core 4.x contract and changes the default algorithms. If you depend on RustCrypto directly, choose the features you need when upgrading.
+
+* SHA-1, SHA-256, and HMAC-SHA-1/256/512 are always available. For AWS SigV4,`reqsign-crypto-rustcrypto = "2"` is sufficient.
+* Enable `all` to retain the 1.x defaults. If you used `default-features = false`in 1.x, keep your algorithm features and add `md5` for any MD5 calls.
+* You can also select service presets. For example,`reqsign-crypto-rustcrypto = { version = "2", features = ["aws-v4a", "upyun"] }`adds P-256 and MD5 without pulling in the service crates.
 * Disabled operations return `ConfigInvalid` and name the missing feature. On`wasm32-unknown-unknown`, RSA, AES-GCM, and random generation remain unsupported even when their feature is enabled, and report `ConfigInvalid`.
 * `reqsign-crypto-boring` is native-only, excluded from the main workspace, and forwards an optional `fips` feature. It is published to crates.io from the explicit standalone release-plan entry after `reqsign-core`. Bind it explicitly: `Context::new().with_crypto(BoringCryptoProvider::new())`.
 
-The facade has no algorithm features. With `default-crypto`, it disables backend defaults and weakly enables only what each service feature needs:
+If you use both the facade’s `reqsign::RustCryptoProvider` re-export and a direct dependency on `reqsign-crypto-rustcrypto`, match the backend major used by the facade. The 1.x and 2.x providers are distinct concrete types, and Cargo does not unify features across those majors. When the facade re-exports 2.x, upgrade your direct dependency to `"2"` and enable the features you need there.
 
-| Facade feature             | Backend feature         |
-| -------------------------- | ----------------------- |
-| aws-v4a                    | p256                    |
-| azure                      | rsa                     |
-| google                     | rsa                     |
-| oracle                     | rsa                     |
-| http-message-signatures    | rsa                     |
-| all other service features | none (hashes and HMACs) |
+With RustCrypto 2.x and `default-crypto`, the facade selects the following algorithms automatically. Direct users can use the same service names as RustCrypto presets.
 
-`full` therefore selects `rsa` and `p256`, not `aes-gcm`. A service feature without `default-crypto` does not pull the crypto backend. If you need`aes-gcm`, depend on `reqsign-crypto-rustcrypto` directly or use a backend that provides it.
+| Facade feature or RustCrypto preset | Backend feature          |
+| ----------------------------------- | ------------------------ |
+| aws-v4a                             | p256                     |
+| azure                               | rsa                      |
+| google                              | rsa                      |
+| oracle                              | rsa                      |
+| http-message-signatures             | rsa                      |
+| upyun                               | md5                      |
+| all other facade services           | none (SHA and HMAC only) |
+
+The facade's `full` feature selects `md5`, `rsa`, and `p256`. A service feature without `default-crypto` does not pull the crypto backend. If you need`aes-gcm`, depend on `reqsign-crypto-rustcrypto` directly or use a backend that provides it.
 
 The facade's `google-credential-access-boundary-client-side` feature is removed. Enable `reqsign-google/credential-access-boundary-client-side`directly; the facade `google` feature no longer turns it on. Because Cargo unifies features on the single `reqsign-google` package, a graph that also enables the facade `google` feature can still see the type through`reqsign::google` re-exports. That is feature unification, not a facade feature; depend on `reqsign-google` directly for this API.
 
@@ -2084,7 +2105,7 @@ reqsign-core = "4"
 
 reqsign-google = { version = "4", features = ["credential-access-boundary-client-side"] }
 
-reqsign-crypto-rustcrypto = { version = "1", default-features = false, features = ["aes-gcm"] }
+reqsign-crypto-rustcrypto = { version = "2", features = ["aes-gcm"] }
 
 bytes = "1"
 
@@ -3342,11 +3363,11 @@ url: https://reqsign.apache.org/docs/providers/baidu-netdisk/
 
 # Baidu Netdisk
 
-Baidu Netdisk Open Platform xpan API requests authenticated with an access\_token query parameter; OAuth refresh, paths, storage operations, headers, and business requests remain caller-owned.
+Baidu Netdisk Open Platform xpan API requests authenticated with an access\_token query parameter; paths, storage operations, headers, and business requests remain caller-owned.
 
 Baidu Netdisk access\_token query parameter— header signing✓ query / presign✓ WASM[docs.rs/reqsign-baidu-netdisk ↗](https://docs.rs/reqsign-baidu-netdisk)
 
-Removes existing access\_token parameters and appends one form-encoded access\_token query parameter while preserving unrelated wire query bytes and all headers. expires\_in is rejected; OAuth refresh and persistence stay with the caller.
+Removes existing access\_token parameters and appends one form-encoded access\_token query parameter while preserving unrelated wire query bytes and all headers. expires\_in is rejected.
 
 ## Get started[​](#get-started "Direct link to Get started")
 
@@ -3393,11 +3414,29 @@ The [Baidu Netdisk Open Platform](https://pan.baidu.com/union/doc/) xpan APIs au
 
 ## Credentials[​](#credentials "Direct link to Credentials")
 
-`StaticCredentialProvider` accepts a token that the caller already obtained through Baidu's Open Platform authorization flow. Reqsign does not read an environment variable, a well-known credential file, or an OAuth token endpoint for Baidu Netdisk. OAuth refresh, single-use refresh-token rotation, and token persistence stay with the caller and are not implemented by this crate.
+Use `StaticCredentialProvider` for an existing access token. To manage the grant in application storage, exchange the current refresh token and save its replacement before checking the access credential. The replacement is needed even when the same response contains an unusable access token or expiry.
 
-The token is a secret. `Debug` output for credentials and the static provider never contains it. Because the token appears in the request URI, treat signed URLs and any logs or error output that include the URI as secret-bearing material.
+```
 
-A token has no tracked expiry in this crate and is reused for the lifetime of the `Signer`. Replace the credential provider or create a new signer to use a different token. Query authentication has no separate presign lifetime here, so signing rejects `expires_in`.
+use reqsign::baidu_netdisk::exchange_refresh_token;
+
+
+let rotation = exchange_refresh_token(&ctx, &client_id, &client_secret, &refresh_token).await?;
+
+store.save_refresh_token(&rotation.refresh_token).await?;
+
+let credential = rotation.credential?;
+
+let access_token = credential.access_token();
+
+let expires_at = credential.expires_at();
+
+
+```
+
+Serialize exchanges and saves for each authorization across tasks and processes. On restart, load the saved replacement. If the response is lost or the process stops before saving the replacement, a new authorization may be required. The refresh request URI contains the client secret and single-use token. Keep it out of logs and disable transport retries for the exchange.
+
+For automatic renewal, pass a synchronous save callback as the fourth argument to `RefreshCredentialProvider::new` and use the provider with `Signer::new`. The provider calls it on every rotation before returning an access credential or validation error. If saving fails, the next call retries saving the same token. The callback must support saving the same value more than once.
 
 The caller owns the API host, method, path, other query parameters, headers (including `User-Agent`), and request body. Do not forward a signed request to an unrelated host.
 
@@ -3412,6 +3451,7 @@ This provider has no ambient default source. Supply an explicit credential provi
 Available `ProvideCredential` implementations. Construct any of them directly, reorder them, or compose them into your own chain — see [Loading credentials](/docs/guides/credentials/):
 
 * [StaticCredentialProvider](https://docs.rs/reqsign-baidu-netdisk/latest/reqsign%5Fbaidu%5Fnetdisk/struct.StaticCredentialProvider.html) — Static access token
+* [RefreshCredentialProvider](https://docs.rs/reqsign-baidu-netdisk/latest/reqsign%5Fbaidu%5Fnetdisk/struct.RefreshCredentialProvider.html) — Single-use refresh token
 
 ---
 
@@ -3984,7 +4024,7 @@ The signer requires an absolute HTTP or HTTPS URI. `@target-uri` is rebuilt from
 
 Verification, response signing, multiple signatures in one call, component parameters, `@request-target`, and body I/O are out of scope. To cover a body, compute a `Content-Digest` before signing and include it in the component list.
 
-HMAC uses raw shared-key bytes. RSA accepts unencrypted PKCS#1 or PKCS#8 PEM and uses the context's `CryptoProvider`. The RustCrypto provider supports RSA on native targets but returns `ConfigInvalid` for it on `wasm32-unknown-unknown`. The HMAC path runs on `wasm32-unknown-unknown` when hosted by a JavaScript runtime through wasm-bindgen, such as a browser or Node. Jiff reads the clock from that host; a bare WASM runtime without a JavaScript clock is unsupported.
+HMAC uses raw shared-key bytes. RSA accepts unencrypted PKCS#1 or PKCS#8 PEM and uses the context's `CryptoProvider`. For native RSA signing with`reqsign-crypto-rustcrypto` 2.x, enable its `http-message-signatures` preset or its `rsa` feature. RSA returns `ConfigInvalid` on `wasm32-unknown-unknown`. The HMAC path runs on `wasm32-unknown-unknown` when hosted by a JavaScript runtime through wasm-bindgen, such as a browser or Node. Jiff reads the clock from that host; a bare WASM runtime without a JavaScript clock is unsupported.
 
 ## Credentials
 
@@ -4395,6 +4435,12 @@ The default chain uses a non-empty `OS_AUTH_TOKEN` as a pre-issued token and mak
 
 A pre-issued token has no service catalog. When `OS_STORAGE_URL` is also set, the environment provider exposes it as the public `object-store` endpoint; otherwise the endpoint remains caller configuration. `StaticCredentialProvider`accepts an explicit token and optional catalog metadata. Install it directly or prepend it with `DefaultCredentialProvider::push_front`, and use`DefaultCredentialProvider::builder().no_env()` to remove both environment sources together.
 
+## Upgrading: domain ID precedence[​](#upgrading-domain-id-precedence "Direct link to Upgrading: domain ID precedence")
+
+Earlier releases ignored `OS_USER_DOMAIN_ID` and `OS_PROJECT_DOMAIN_ID`. The environment provider now gives a non-empty ID precedence over the corresponding`OS_USER_DOMAIN_NAME` or `OS_PROJECT_DOMAIN_NAME`. If an ID and its name identify different domains, upgrading can change the authenticated user domain or project scope, or cause authentication to fail. Deployments that set only names keep their existing behavior; empty IDs are ignored.
+
+Before upgrading, check any configured domain IDs. Remove them to retain name-based selection, or ensure they identify the intended domains. When neither project domain variable is set, the project inherits the selected user domain, including its ID. An explicitly configured `KeystoneCredentialProvider` uses its own domain settings and does not read domain IDs from the environment.
+
 ## Swift TempURL[​](#swift-tempurl "Direct link to Swift TempURL")
 
 TempURL presigning is separate from `X-Auth-Token` request signing. It uses the account or container key configured through `X-Account-Meta-Temp-URL-Key` or`X-Container-Meta-Temp-URL-Key`; it never uses a Keystone identity token as the key.
@@ -4799,6 +4845,8 @@ signer.sign(&mut req, None).await?;
 ```
 
 The default chain selects the session for `bucket` from the Upyun CLI (`upx`) configuration at `~/.upx.cfg`. A matching current session is preferred, then the first session for that bucket. The discovered credential is scoped to that bucket: every signature requires the first segment of the request's wire path to exactly equal it, including when a cached credential is reused. This is a local check of the request target and does not assume server-side path rewriting. The file has no account or endpoint scope beyond the bucket. Install`StaticCredentialProvider` directly, or push it in front of the default chain, when credentials come from application configuration; explicit static credentials are unscoped unless the caller sets a bucket. The default source and prepended providers fail closed: a provider error is returned instead of falling through to a lower-priority source.
+
+Upyun signing always requires MD5 for the operator password. The facade selects it with `upyun` and `default-crypto`. If you use`reqsign-crypto-rustcrypto` 2.x directly, enable its `upyun` preset.
 
 The signer adds `Date` and `Authorization`. Set `Content-MD5` before signing when the request body should participate in the signature. The signed URI is the request's wire path and raw query exactly as supplied, so endpoints such as`?usage` and `?metadata=...` are covered; the signer does not decode, reorder, or rebuild those bytes. It does not create presigned URLs or token credentials, and it does not send the request.
 
@@ -5239,7 +5287,8 @@ Precise, per-item API documentation lives on docs.rs, generated from the source 
 
 ## Crypto providers[​](#crypto-providers "Direct link to Crypto providers")
 
-* [reqsign-crypto-rustcrypto](https://docs.rs/reqsign-crypto-rustcrypto) — pure-Rust provider with additive `rsa`, `p256`, and `aes-gcm` features and the supported WASM subset
+* [reqsign-crypto-rustcrypto](https://docs.rs/reqsign-crypto-rustcrypto) — pure-Rust provider with SHA and HMAC by default. Version 2 adds optional operations through [service presets](/docs/guides/upgrading-to-0.21/#backend-crates-and-features),`md5`, `rsa`, `p256`, `aes-gcm`, or `all`. WASM supports SHA, HMAC, MD5, and P-256.
+* [reqsign-crypto-aws-lc-rs](https://github.com/apache/reqsign/tree/main/crypto/aws-lc-rs) — native AWS-LC provider with an optional `fips` feature and support for 2048–8192-bit RSA keys. MD5 is unavailable.
 * [reqsign-crypto-boring](https://docs.rs/reqsign-crypto-boring) — native BoringSSL provider, built outside the main workspace and published to crates.io from the explicit standalone release-plan entry
 
 ## Context components[​](#context-components "Direct link to Context components")
@@ -5247,6 +5296,7 @@ Precise, per-item API documentation lives on docs.rs, generated from the source 
 * [reqsign-file-read-tokio](https://docs.rs/reqsign-file-read-tokio)
 * [reqsign-http-send-reqwest](https://docs.rs/reqsign-http-send-reqwest)
 * [reqsign-command-execute-tokio](https://docs.rs/reqsign-command-execute-tokio)
+* [reqsign-sleep-tokio](https://docs.rs/reqsign-sleep-tokio)
 
 ---
 
@@ -5313,7 +5363,7 @@ The two validity checks have different jobs — `is_valid()` answers the_caching
 | Bounds credential validity; header signing regardless  | Oracle Cloud                                                                                                       |
 | Ignored; header signing always uses the current Date   | Upyun                                                                                                              |
 | Rejected (header authentication only)                  | AWS HTTP Bearer, Azure RequestSigner::bearer(), Aliyun Drive, Cloudflare, Yandex Disk                              |
-| Rejected; static query authentication only             | Baidu Netdisk                                                                                                      |
+| Rejected (access-token query authentication only)      | Baidu Netdisk                                                                                                      |
 | Rejected; header signing only                          | Vercel Blob, Vercel Artifacts                                                                                      |
 | Requests a granted credential's validity window        | Granting operations (subject to the operation's own maximum)                                                       |
 
@@ -5368,9 +5418,9 @@ Reqsign publishes many crates on five tracks:
 
 | Track                       | Crates                                                                                                                                                                                                                                                                                  | Scheme                                                                                                         |
 | --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| Core + established services | reqsign-core, reqsign-aws-core, every established reqsign-<provider> service crate, reqsign-http-message-signatures, reqsign-file-read-tokio, reqsign-command-execute-tokio                                                                                                             | Lockstep major (currently 4.x)                                                                                 |
+| Core + established services | reqsign-core, reqsign-aws-core, every established reqsign-<provider> service crate, reqsign-http-message-signatures, reqsign-file-read-tokio, reqsign-command-execute-tokio, reqsign-sleep-tokio                                                                                        | Lockstep major (currently 4.x)                                                                                 |
 | Provider and shared crates  | reqsign-b2, reqsign-aliyun-drive, reqsign-baidu-netdisk, reqsign-cloudflare, reqsign-dropbox, reqsign-github, reqsign-koofr, reqsign-oauth2, reqsign-onedrive, reqsign-seafile, reqsign-upyun, reqsign-vercel, reqsign-yandex-disk, and later crates introduced after the lockstep line | Independent major, starting at 1.0.0                                                                           |
-| Crypto backends             | reqsign-crypto-rustcrypto, reqsign-crypto-boring                                                                                                                                                                                                                                        | Independent major, starting at 1.0.0                                                                           |
+| Crypto backends             | reqsign-crypto-rustcrypto, reqsign-crypto-aws-lc-rs, reqsign-crypto-boring                                                                                                                                                                                                              | Independent majors (RustCrypto 2.x, AWS-LC and BoringSSL 1.x)                                                  |
 | Reqwest adapter             | reqsign-http-send-reqwest                                                                                                                                                                                                                                                               | Independent major (currently 5.x), offset from the core major so reqwest major bumps do not force a core major |
 | Facade                      | reqsign                                                                                                                                                                                                                                                                                 | Independent (currently 0.21.x)                                                                                 |
 
@@ -5394,13 +5444,13 @@ reqsign-aws-v4 = "4"
 
 ```
 
-Every release ships as an ASF source release plus crates.io packages — see[Download](/download/). The crates.io publish plan also carries the standalone[reqsign-crypto-boring](https://github.com/apache/reqsign/tree/main/crypto/boring)manifest, which is built outside the main workspace and published after`reqsign-core`. Release notes and migration steps for breaking majors are published with each[GitHub release](https://github.com/apache/reqsign/releases).
+Every release ships as an ASF source release plus crates.io packages — see[Download](/download/). The crates.io publish plan includes the standalone[reqsign-crypto-aws-lc-rs](https://github.com/apache/reqsign/tree/main/crypto/aws-lc-rs)and [reqsign-crypto-boring](https://github.com/apache/reqsign/tree/main/crypto/boring)crates. Both build outside the main workspace and publish after `reqsign-core`. Each breaking major includes release notes and migration steps in the[GitHub release](https://github.com/apache/reqsign/releases).
 
 ## Targets[​](#targets "Direct link to Targets")
 
 **Rust version.** The workspace declares `rust-version = "1.87.0"` — the minimum supported Rust. The RustCrypto backend's `rsa 0.10` dependency requires this version. CI tracks stable; MSRV bumps are treated as observable changes, not patch-level noise.
 
-**Native.** Reqsign is pure Rust with no C dependencies of its own; CI exercises Linux, macOS, and Windows. The default context components (Tokio file reading and command execution, reqwest HTTP) run wherever those crates do.
+**Native.** Reqsign is pure Rust with no C dependencies of its own; CI exercises Linux, macOS, and Windows. The default context components (Tokio file reading, command execution, and timers, reqwest HTTP) run wherever those crates do.
 
 **WASM.** `wasm32-unknown-unknown` is a supported, CI-verified target for a defined subset: `reqsign-core`, `reqsign-aws-core`, and the AWS SigV4, AWS SigV4a, Azure Storage, GitHub, Aliyun OSS, Aliyun Drive, Backblaze B2, Baidu Netdisk, Cloudflare, Vercel Blob, Vercel Artifacts, Tencent COS, Dropbox, HTTP Message Signatures, Koofr, OneDrive, Upyun, Yandex Disk, and Seafile providers. The shared`reqsign-oauth2` crate and the `oauth2` facade feature are checked in the same subset. Cloudflare and Vercel environment, static, and header signing work without a JavaScript clock. Baidu Netdisk static query signing needs no JavaScript clock. Seafile signing also needs no JavaScript clock. Koofr signing needs no JavaScript clock. GitHub environment, static, and anonymous signing work without a JavaScript clock; GitHub CLI discovery needs a`CommandExecute` adapter and is unavailable in bare WASM runtimes. Yandex Disk static credentials without an expiry and header signing work without a JavaScript clock; expiring Yandex Disk credentials read it. B2 signing and the Upyun default signer, HTTP Message Signatures signing, expiring Yandex Disk credentials, and Dropbox, OAuth2, Aliyun Drive, and OneDrive runtime signing or refresh require a wasm-bindgen JavaScript host for the clock; see the[Custom runtimes & WASM guide](/docs/guides/custom-runtimes/). The clock-free and clock-dependent examples in this page are not exhaustive: a compile-tested provider not named here may still read the clock on some runtime paths. The[provider matrix](/docs/providers/) is the authoritative per-provider status.
 
